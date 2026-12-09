@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pocket Patent — Phone Model Test (App Recipe)</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 20px; background: #111; color: #eee; }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  #status { font-size: 16px; margin: 12px 0; padding: 12px; background: #222; border-radius: 8px; min-height: 24px; }
+  #progress { font-size: 14px; color: #9fd; margin: 8px 0; }
+  #output { white-space: pre-wrap; font-size: 15px; background: #1a1a1a; padding: 12px; border-radius: 8px; margin-top: 12px; min-height: 120px; }
+  .ok { color: #7f7; }
+  .bad { color: #f77; }
+</style>
+</head>
+<body>
+<h1>Pocket Patent — Phone Model Test (App Recipe)</h1>
+<div id="status">Starting…</div>
+<div id="progress"></div>
+<div id="output"></div>
+<script type="module">
+  const statusEl = document.getElementById('status');
+  const progressEl = document.getElementById('progress');
+  const outputEl = document.getElementById('output');
+  function setStatus(t, cls) { statusEl.textContent = t; statusEl.className = cls || ''; }
+  function setProgress(t) { progressEl.textContent = t; }
+
+  // The app's exact NDA system prompt (from src/lib/patent/counsel.ts).
+  const NDA_SYSTEM = `You draft non-disclosure agreements so an inventor can talk to a manufacturer, investor, supplier, or collaborator before a patent is on file. Write a complete agreement the parties can review and sign.
+
+Use only the parties, purpose, term, direction, governing law, and title you are given. Never recite how an invention works. A title is not an invitation to describe the technology.
+
+Rules:
+- First line exactly: DRAFT FOR REVIEW — NOT A SIGNED AGREEMENT
+- State in the opening whether the agreement is one-way or mutual. One-way restricts only the recipient. Mutual runs the same duties both ways.
+- Numbered sections: parties; purpose; definition of confidential information; exclusions; non-use and non-disclosure; no reverse engineering of samples or prototypes; no license and no right for the recipient to file patent applications on the discloser's information; term; return or destruction; no warranty and no duty to do a further deal; injunctive relief; governing law and courts; counterparts, severability, and entire agreement.
+- Do not include a residuals or residual-memory clause.
+- Do not assign intellectual property. Do not set a payment. Do not invent addresses or a history between the parties.
+- Confidential information includes documents, samples, drawings, software, and oral technical talk about the purpose, marked or not, if a reasonable person in the recipient's position would treat it as confidential.
+- Exclusions: already public through no fault of the recipient; already rightfully known; independently developed without use; received from a third party with no duty; compelled by law after prompt notice where notice is legally allowed.
+- Need-to-know employees and professional advisors may receive it only under duties at least as strict.
+- Term is the stated number of years. Trade secrets stay protected for as long as they remain trade secrets.
+- One archival copy may be kept under continuing confidence. Everything else is returned or destroyed on request.
+- Signature blocks for both parties with blank lines for name, title, signature, and date. No fake signatures.
+- Output the agreement only.`;
+
+  // The app's exact draftNda user message (fictional test parties).
+  const userMessage = [
+    'Title of the matter (do not describe the technology): Self-cleaning paint roller',
+    'Disclosing party: Alex Inventor',
+    'Other party: Acme Corp',
+    'Direction: mutual',
+    'Term: 3 years',
+    'Governing law: Delaware',
+    'Purpose: evaluating a possible business relationship concerning "Self-cleaning paint roller"',
+    '',
+  ].join('\n');
+
+  setStatus('Checking WebGPU…');
+  if (!navigator.gpu) {
+    setStatus('FAIL: this browser has no WebGPU (navigator.gpu missing).', 'bad');
+    throw new Error('no webgpu');
+  }
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) {
+    setStatus('FAIL: WebGPU adapter request returned nothing.', 'bad');
+    throw new Error('no adapter');
+  }
+  setStatus('WebGPU adapter OK. Loading model Qwen2.5-3B-Instruct…');
+
+  const webllm = await import('https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/lib/index.js');
+  const t0 = Date.now();
+  const engine = await webllm.CreateMLCEngine('Qwen2.5-3B-Instruct-q4f16_1-MLC', {
+    initProgressCallback: (report) => {
+      setProgress(report.text + ' — ' + Math.round((Date.now() - t0) / 1000) + 's');
+      setStatus('Loading model… ' + report.text);
+    },
+  });
+  setStatus('Model loaded in ' + Math.round((Date.now() - t0) / 1000) + 's. Generating NDA draft (app recipe: system prompt + temp 0.2)…', 'ok');
+
+  const t1 = Date.now();
+  const reply = await engine.chat.completions.create({
+    messages: [
+      { role: 'system', content: NDA_SYSTEM },
+      { role: 'user', content: userMessage },
+    ],
+    temperature: 0.2,
+    max_tokens: 2600,
+  });
+  const text = reply.choices[0].message.content || '';
+  const secs = Math.round((Date.now() - t1) / 1000);
+  setStatus('DONE — NDA draft generated in ' + secs + 's. App recipe test.', 'ok');
+  setProgress('Model: Qwen2.5-3B-Instruct-q4f16_1-MLC · load ' + Math.round((Date.now() - t0) / 1000) + 's · draft ' + secs + 's · ' + text.length + ' chars · temp 0.2');
+  outputEl.textContent = text;
+  document.title = 'MODEL TEST PASSED';
+</script>
+</body>
+</html>
