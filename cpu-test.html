@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pocket Patent — Phone Model Test (CPU / WASM)</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 20px; background: #111; color: #eee; }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  #status { font-size: 16px; margin: 12px 0; padding: 12px; background: #222; border-radius: 8px; min-height: 24px; }
+  #progress { font-size: 14px; color: #9fd; margin: 8px 0; }
+  #output { white-space: pre-wrap; font-size: 15px; background: #1a1a1a; padding: 12px; border-radius: 8px; margin-top: 12px; min-height: 120px; }
+  #smoke { font-size: 16px; margin: 12px 0; padding: 12px; background: #1a2a1a; border-radius: 8px; min-height: 24px; }
+  .ok { color: #7f7; }
+  .bad { color: #f77; }
+  a { color: #8cf; }
+</style>
+</head>
+<body>
+<h1>Pocket Patent — Phone Model Test (CPU / WASM)</h1>
+<p>This page runs the model on the phone's main processor (CPU), not the graphics chip. No WebGPU. If the words come out clean, the CPU lane works on this phone.</p>
+<div id="status">Starting…</div>
+<div id="progress"></div>
+<div id="smoke"></div>
+<div id="output"></div>
+<script type="module">
+  const statusEl = document.getElementById('status');
+  const progressEl = document.getElementById('progress');
+  const smokeEl = document.getElementById('smoke');
+  const outputEl = document.getElementById('output');
+  function setStatus(t, cls) { statusEl.textContent = t; statusEl.className = cls || ''; }
+  function setProgress(t) { progressEl.textContent = t; }
+
+  // The app's exact NDA system prompt (from src/lib/patent/counsel.ts).
+  const NDA_SYSTEM = `You draft non-disclosure agreements so an inventor can talk to a manufacturer, investor, supplier, or collaborator before a patent is on file. Write a complete agreement the parties can review and sign.
+
+Use only the parties, purpose, term, direction, governing law, and title you are given. Never recite how an invention works. A title is not an invitation to describe the technology.
+
+Rules:
+- First line exactly: DRAFT FOR REVIEW — NOT A SIGNED AGREEMENT
+- State in the opening whether the agreement is one-way or mutual. One-way restricts only the recipient. Mutual runs the same duties both ways.
+- Numbered sections: parties; purpose; definition of confidential information; exclusions; non-use and non-disclosure; no reverse engineering of samples or prototypes; no license and no right for the recipient to file patent applications on the discloser's information; term; return or destruction; no warranty and no duty to do a further deal; injunctive relief; governing law and courts; counterparts, severability, and entire agreement.
+- Do not include a residuals or residual-memory clause.
+- Do not assign intellectual property. Do not set a payment. Do not invent addresses or a history between the parties.
+- Confidential information includes documents, samples, drawings, software, and oral technical talk about the purpose, marked or not, if a reasonable person in the recipient's position would treat it as confidential.
+- Exclusions: already public through no fault of the recipient; already rightfully known; independently developed without use; received from a third party with no duty; compelled by law after prompt notice where notice is legally allowed.
+- Need-to-know employees and professional advisors may receive it only under duties at least as strict.
+- Term is the stated number of years. Trade secrets stay protected for as long as they remain trade secrets.
+- One archival copy may be kept under continuing confidence. Everything else is returned or destroyed on request.
+- Signature blocks for both parties with blank lines for name, title, signature, and date. No fake signatures.
+- Output the agreement only.`;
+
+  // The app's exact draftNda user message (fictional test parties).
+  const userMessage = [
+    'Title of the matter (do not describe the technology): Self-cleaning paint roller',
+    'Disclosing party: Alex Inventor',
+    'Other party: Acme Corp',
+    'Direction: mutual',
+    'Term: 3 years',
+    'Governing law: Delaware',
+    'Purpose: evaluating a possible business relationship concerning "Self-cleaning paint roller"',
+    '',
+  ].join('\n');
+
+  const MODEL = 'HuggingFaceTB/SmolLM2-360M-Instruct';
+  setStatus('Loading Transformers.js (CPU/WASM lane, no WebGPU)…');
+  const { pipeline, TextStreamer } = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3');
+
+  const t0 = Date.now();
+  let lastFile = '';
+  const generator = await pipeline('text-generation', MODEL, {
+    dtype: 'q8',
+    device: 'wasm',
+    progress_callback: (p) => {
+      if (p.status === 'progress' && p.file) {
+        lastFile = p.file;
+        setProgress('Downloading ' + p.file + ' — ' + Math.round(p.progress || 0) + '% · ' + Math.round((Date.now() - t0) / 1000) + 's');
+        setStatus('Loading model on CPU… ' + p.file);
+      } else if (p.status === 'ready') {
+        setProgress('Model files ready · ' + Math.round((Date.now() - t0) / 1000) + 's');
+      }
+    },
+  });
+  const loadSecs = Math.round((Date.now() - t0) / 1000);
+  setStatus('Model loaded on CPU in ' + loadSecs + 's. Smoke test first…', 'ok');
+
+  // Smoke test: one sentence echo. Clean English here = the CPU lane works.
+  const smokeOut = await generator(
+    [{ role: 'user', content: 'Reply with exactly this sentence and nothing else: The quick brown fox jumps over the lazy dog.' }],
+    { max_new_tokens: 60, temperature: 0.2, do_sample: true, return_full_text: false }
+  );
+  const smokeText = (smokeOut[0].generated_text || '').trim();
+  smokeEl.textContent = 'SMOKE TEST (should read "The quick brown fox jumps over the lazy dog."): ' + smokeText;
+  smokeEl.className = smokeText.includes('quick brown fox') ? 'ok' : 'bad';
+
+  setStatus('Smoke done. Generating NDA draft on CPU (app system prompt + temp 0.2)…', 'ok');
+  const t1 = Date.now();
+  let draftText = '';
+  const streamer = new TextStreamer(generator.tokenizer, {
+    skip_prompt: true,
+    skip_special_tokens: true,
+    callback_function: (chunk) => {
+      draftText += chunk;
+      outputEl.textContent = draftText;
+      setProgress('Generating on CPU… ' + draftText.length + ' chars · ' + Math.round((Date.now() - t1) / 1000) + 's');
+    },
+  });
+  await generator(
+    [
+      { role: 'system', content: NDA_SYSTEM },
+      { role: 'user', content: userMessage },
+    ],
+    { max_new_tokens: 1500, temperature: 0.2, do_sample: true, return_full_text: false, streamer }
+  );
+  const secs = Math.round((Date.now() - t1) / 1000);
+  setStatus('DONE — NDA draft generated on CPU in ' + secs + 's.', 'ok');
+  setProgress('Model: ' + MODEL + ' q8 · device: wasm (CPU) · load ' + loadSecs + 's · draft ' + secs + 's · ' + draftText.length + ' chars · temp 0.2 · max_new_tokens 1500');
+  // Save the raw output so the exact text survives for diagnosis.
+  const blob = new Blob([draftText], { type: 'text/plain' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'cpu-nda-draft.txt';
+  a.textContent = 'Download this draft as a .txt file';
+  outputEl.appendChild(document.createElement('br'));
+  outputEl.appendChild(a);
+  document.title = 'CPU TEST DONE';
+</script>
+</body>
+</html>
