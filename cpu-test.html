@@ -31,6 +31,14 @@
   function setStatus(t, cls) { statusEl.textContent = t; statusEl.className = cls || ''; }
   function setProgress(t) { progressEl.textContent = t; }
 
+  // Surface any error on the page instead of freezing silently.
+  window.addEventListener('error', (e) => {
+    setStatus('ERROR: ' + (e.message || e.type), 'bad');
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    setStatus('ERROR: ' + ((e.reason && e.reason.message) || e.reason || 'unhandled rejection'), 'bad');
+  });
+
   // The app's exact NDA system prompt (from src/lib/patent/counsel.ts).
   const NDA_SYSTEM = `You draft non-disclosure agreements so an inventor can talk to a manufacturer, investor, supplier, or collaborator before a patent is on file. Write a complete agreement the parties can review and sign.
 
@@ -63,67 +71,86 @@ Rules:
   ].join('\n');
 
   const MODEL = 'HuggingFaceTB/SmolLM2-360M-Instruct';
-  setStatus('Loading Transformers.js (CPU/WASM lane, no WebGPU)…');
-  const { pipeline, TextStreamer } = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3');
+  try {
+    setStatus('Loading Transformers.js (CPU/WASM lane, no WebGPU)…');
+    const { pipeline, TextStreamer, env } = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3');
+    // Single thread: GitHub Pages sends no cross-origin-isolation headers, so
+    // SharedArrayBuffer threading is unavailable; force 1 thread to avoid a hang.
+    env.backends.onnx.wasm.numThreads = 1;
 
-  const t0 = Date.now();
-  let lastFile = '';
-  const generator = await pipeline('text-generation', MODEL, {
-    dtype: 'q8',
-    device: 'wasm',
-    progress_callback: (p) => {
-      if (p.status === 'progress' && p.file) {
-        lastFile = p.file;
-        setProgress('Downloading ' + p.file + ' — ' + Math.round(p.progress || 0) + '% · ' + Math.round((Date.now() - t0) / 1000) + 's');
-        setStatus('Loading model on CPU… ' + p.file);
-      } else if (p.status === 'ready') {
-        setProgress('Model files ready · ' + Math.round((Date.now() - t0) / 1000) + 's');
-      }
-    },
-  });
-  const loadSecs = Math.round((Date.now() - t0) / 1000);
-  setStatus('Model loaded on CPU in ' + loadSecs + 's. Smoke test first…', 'ok');
+    const t0 = Date.now();
+    const generator = await pipeline('text-generation', MODEL, {
+      dtype: 'q4',
+      device: 'wasm',
+      progress_callback: (p) => {
+        if (p.status === 'progress' && p.file) {
+          setProgress('Downloading ' + p.file + ' — ' + Math.round(p.progress || 0) + '% · ' + Math.round((Date.now() - t0) / 1000) + 's');
+          setStatus('Loading model on CPU… ' + p.file);
+        } else if (p.status === 'ready') {
+          setProgress('Model files ready · ' + Math.round((Date.now() - t0) / 1000) + 's');
+        }
+      },
+    });
+    const loadSecs = Math.round((Date.now() - t0) / 1000);
+    setStatus('Model loaded on CPU in ' + loadSecs + 's. Smoke test first…', 'ok');
 
-  // Smoke test: one sentence echo. Clean English here = the CPU lane works.
-  const smokeOut = await generator(
-    [{ role: 'user', content: 'Reply with exactly this sentence and nothing else: The quick brown fox jumps over the lazy dog.' }],
-    { max_new_tokens: 60, temperature: 0.2, do_sample: true, return_full_text: false }
-  );
-  const smokeText = (smokeOut[0].generated_text || '').trim();
-  smokeEl.textContent = 'SMOKE TEST (should read "The quick brown fox jumps over the lazy dog."): ' + smokeText;
-  smokeEl.className = smokeText.includes('quick brown fox') ? 'ok' : 'bad';
+    // Smoke test with streaming + elapsed ticker so a stall is visible.
+    const ts = Date.now();
+    let smokeText = '';
+    const ticker = setInterval(() => {
+      setProgress('Smoke test generating… ' + smokeText.length + ' chars · ' + Math.round((Date.now() - ts) / 1000) + 's');
+    }, 1000);
+    const smokeStreamer = new TextStreamer(generator.tokenizer, {
+      skip_prompt: true,
+      skip_special_tokens: true,
+      callback_function: (chunk) => {
+        smokeText += chunk;
+        smokeEl.textContent = 'SMOKE TEST (should read "The quick brown fox jumps over the lazy dog."): ' + smokeText;
+      },
+    });
+    await generator(
+      [{ role: 'user', content: 'Reply with exactly this sentence and nothing else: The quick brown fox jumps over the lazy dog.' }],
+      { max_new_tokens: 60, temperature: 0.2, do_sample: true, return_full_text: false, streamer: smokeStreamer }
+    );
+    clearInterval(ticker);
+    smokeText = smokeText.trim();
+    smokeEl.textContent = 'SMOKE TEST (should read "The quick brown fox jumps over the lazy dog."): ' + smokeText;
+    smokeEl.className = smokeText.includes('quick brown fox') ? 'ok' : 'bad';
 
-  setStatus('Smoke done. Generating NDA draft on CPU (app system prompt + temp 0.2)…', 'ok');
-  const t1 = Date.now();
-  let draftText = '';
-  const streamer = new TextStreamer(generator.tokenizer, {
-    skip_prompt: true,
-    skip_special_tokens: true,
-    callback_function: (chunk) => {
-      draftText += chunk;
-      outputEl.textContent = draftText;
-      setProgress('Generating on CPU… ' + draftText.length + ' chars · ' + Math.round((Date.now() - t1) / 1000) + 's');
-    },
-  });
-  await generator(
-    [
-      { role: 'system', content: NDA_SYSTEM },
-      { role: 'user', content: userMessage },
-    ],
-    { max_new_tokens: 1500, temperature: 0.2, do_sample: true, return_full_text: false, streamer }
-  );
-  const secs = Math.round((Date.now() - t1) / 1000);
-  setStatus('DONE — NDA draft generated on CPU in ' + secs + 's.', 'ok');
-  setProgress('Model: ' + MODEL + ' q8 · device: wasm (CPU) · load ' + loadSecs + 's · draft ' + secs + 's · ' + draftText.length + ' chars · temp 0.2 · max_new_tokens 1500');
-  // Save the raw output so the exact text survives for diagnosis.
-  const blob = new Blob([draftText], { type: 'text/plain' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = 'cpu-nda-draft.txt';
-  a.textContent = 'Download this draft as a .txt file';
-  outputEl.appendChild(document.createElement('br'));
-  outputEl.appendChild(a);
-  document.title = 'CPU TEST DONE';
+    setStatus('Smoke done. Generating NDA draft on CPU (app system prompt + temp 0.2)…', 'ok');
+    const t1 = Date.now();
+    let draftText = '';
+    const streamer = new TextStreamer(generator.tokenizer, {
+      skip_prompt: true,
+      skip_special_tokens: true,
+      callback_function: (chunk) => {
+        draftText += chunk;
+        outputEl.textContent = draftText;
+        setProgress('Generating on CPU… ' + draftText.length + ' chars · ' + Math.round((Date.now() - t1) / 1000) + 's');
+      },
+    });
+    await generator(
+      [
+        { role: 'system', content: NDA_SYSTEM },
+        { role: 'user', content: userMessage },
+      ],
+      { max_new_tokens: 1500, temperature: 0.2, do_sample: true, return_full_text: false, streamer }
+    );
+    const secs = Math.round((Date.now() - t1) / 1000);
+    setStatus('DONE — NDA draft generated on CPU in ' + secs + 's.', 'ok');
+    setProgress('Model: ' + MODEL + ' q4 · device: wasm (CPU, 1 thread) · load ' + loadSecs + 's · draft ' + secs + 's · ' + draftText.length + ' chars · temp 0.2 · max_new_tokens 1500');
+    const blob = new Blob([draftText], { type: 'text/plain' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'cpu-nda-draft.txt';
+    a.textContent = 'Download this draft as a .txt file';
+    outputEl.appendChild(document.createElement('br'));
+    outputEl.appendChild(a);
+    document.title = 'CPU TEST DONE';
+  } catch (err) {
+    setStatus('ERROR: ' + ((err && err.message) || err), 'bad');
+    document.title = 'CPU TEST ERROR';
+  }
 </script>
 </body>
 </html>
