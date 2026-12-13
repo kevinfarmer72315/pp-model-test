@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pocket Patent — Phone Model Test (CPU / WASM)</title>
+<title>Pocket Patent — Phone Model Test (CPU / llama.cpp)</title>
 <style>
   body { font-family: system-ui, sans-serif; margin: 0; padding: 20px; background: #111; color: #eee; }
   h1 { font-size: 20px; margin: 0 0 8px; }
@@ -17,8 +17,8 @@
 </style>
 </head>
 <body>
-<h1>Pocket Patent — Phone Model Test (CPU / WASM)</h1>
-<p>This page runs the model on the phone's main processor (CPU), not the graphics chip. No WebGPU. If the words come out clean, the CPU lane works on this phone.</p>
+<h1>Pocket Patent — Phone Model Test (CPU / llama.cpp)</h1>
+<p>This page runs a bigger model on the phone's main processor (CPU), not the graphics chip. No WebGPU. If the words come out clean and the draft holds together, this is the app's drafting engine.</p>
 <div id="status">Starting…</div>
 <div id="progress"></div>
 <div id="smoke"></div>
@@ -31,7 +31,6 @@
   function setStatus(t, cls) { statusEl.textContent = t; statusEl.className = cls || ''; }
   function setProgress(t) { progressEl.textContent = t; }
 
-  // Surface any error on the page instead of freezing silently.
   window.addEventListener('error', (e) => {
     setStatus('ERROR: ' + (e.message || e.type), 'bad');
   });
@@ -58,7 +57,6 @@ Rules:
 - Signature blocks for both parties with blank lines for name, title, signature, and date. No fake signatures.
 - Output the agreement only.`;
 
-  // The app's exact draftNda user message (fictional test parties).
   const userMessage = [
     'Title of the matter (do not describe the technology): Self-cleaning paint roller',
     'Disclosing party: Alex Inventor',
@@ -70,47 +68,59 @@ Rules:
     '',
   ].join('\n');
 
-  const MODEL = 'onnx-community/Qwen2.5-1.5B-Instruct';
+  const REPO = 'Qwen/Qwen2.5-1.5B-Instruct-GGUF';
+  const FILE = 'qwen2.5-1.5b-instruct-q4_0.gguf';
   try {
-    setStatus('Loading Transformers.js (CPU/WASM lane, no WebGPU)…');
-    const { pipeline, TextStreamer, env } = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3');
-    // Single thread: GitHub Pages sends no cross-origin-isolation headers, so
-    // SharedArrayBuffer threading is unavailable; force 1 thread to avoid a hang.
-    env.backends.onnx.wasm.numThreads = 1;
+    setStatus('Loading llama.cpp (CPU lane, no WebGPU)…');
+    const { Wllama } = await import('https://cdn.jsdelivr.net/npm/@wllama/wllama@4.0.0/esm/index.js');
+    const { default: WasmFromCDN } = await import('https://cdn.jsdelivr.net/npm/@wllama/wllama@4.0.0/esm/wasm-from-cdn.js');
+    const wllama = new Wllama(WasmFromCDN);
 
     const t0 = Date.now();
-    const generator = await pipeline('text-generation', MODEL, {
-      dtype: 'q4',
-      device: 'wasm',
-      progress_callback: (p) => {
-        if (p.status === 'progress' && p.file) {
-          setProgress('Downloading ' + p.file + ' — ' + Math.round(p.progress || 0) + '% · ' + Math.round((Date.now() - t0) / 1000) + 's');
-          setStatus('Loading model on CPU… ' + p.file);
-        } else if (p.status === 'ready') {
-          setProgress('Model files ready · ' + Math.round((Date.now() - t0) / 1000) + 's');
-        }
-      },
-    });
+    await wllama.loadModelFromHF(
+      { repo: REPO, file: FILE },
+      {
+        n_ctx: 4096,
+        n_gpu_layers: 0,
+        progressCallback: ({ loaded, total }) => {
+          const pct = total ? Math.round((loaded / total) * 100) : 0;
+          setStatus('Loading model on CPU… ' + FILE);
+          setProgress('Downloading ' + FILE + ' — ' + pct + '% · ' + Math.round((Date.now() - t0) / 1000) + 's');
+        },
+      }
+    );
     const loadSecs = Math.round((Date.now() - t0) / 1000);
     setStatus('Model loaded on CPU in ' + loadSecs + 's. Smoke test first…', 'ok');
+    setProgress('Model files ready · ' + loadSecs + 's · multithread: ' + wllama.isMultithread());
 
-    // Smoke test with streaming + elapsed ticker so a stall is visible.
+    async function streamChat(messages, maxTokens, onText) {
+      let text = '';
+      const stream = await wllama.createChatCompletion({
+        messages,
+        temperature: 0.2,
+        max_tokens: maxTokens,
+        stream: true,
+      });
+      for await (const chunk of stream) {
+        const delta = chunk.choices?.[0]?.delta?.content || '';
+        if (delta) {
+          text += delta;
+          onText(text);
+        }
+      }
+      return text;
+    }
+
     const ts = Date.now();
-    let smokeText = '';
     const ticker = setInterval(() => {
-      setProgress('Smoke test generating… ' + smokeText.length + ' chars · ' + Math.round((Date.now() - ts) / 1000) + 's');
+      setProgress('Smoke test generating… ' + Math.round((Date.now() - ts) / 1000) + 's');
     }, 1000);
-    const smokeStreamer = new TextStreamer(generator.tokenizer, {
-      skip_prompt: true,
-      skip_special_tokens: true,
-      callback_function: (chunk) => {
-        smokeText += chunk;
-        smokeEl.textContent = 'SMOKE TEST (should read "The quick brown fox jumps over the lazy dog."): ' + smokeText;
-      },
-    });
-    await generator(
+    let smokeText = await streamChat(
       [{ role: 'user', content: 'Reply with exactly this sentence and nothing else: The quick brown fox jumps over the lazy dog.' }],
-      { max_new_tokens: 60, temperature: 0.2, do_sample: true, return_full_text: false, streamer: smokeStreamer }
+      60,
+      (text) => {
+        smokeEl.textContent = 'SMOKE TEST (should read "The quick brown fox jumps over the lazy dog."): ' + text;
+      }
     );
     clearInterval(ticker);
     smokeText = smokeText.trim();
@@ -119,26 +129,20 @@ Rules:
 
     setStatus('Smoke done. Generating NDA draft on CPU (app system prompt + temp 0.2)…', 'ok');
     const t1 = Date.now();
-    let draftText = '';
-    const streamer = new TextStreamer(generator.tokenizer, {
-      skip_prompt: true,
-      skip_special_tokens: true,
-      callback_function: (chunk) => {
-        draftText += chunk;
-        outputEl.textContent = draftText;
-        setProgress('Generating on CPU… ' + draftText.length + ' chars · ' + Math.round((Date.now() - t1) / 1000) + 's');
-      },
-    });
-    await generator(
+    const draftText = await streamChat(
       [
         { role: 'system', content: NDA_SYSTEM },
         { role: 'user', content: userMessage },
       ],
-      { max_new_tokens: 1500, temperature: 0.2, do_sample: true, return_full_text: false, streamer }
+      1500,
+      (text) => {
+        outputEl.textContent = text;
+        setProgress('Generating on CPU… ' + text.length + ' chars · ' + Math.round((Date.now() - t1) / 1000) + 's');
+      }
     );
     const secs = Math.round((Date.now() - t1) / 1000);
     setStatus('DONE — NDA draft generated on CPU in ' + secs + 's.', 'ok');
-    setProgress('Model: ' + MODEL + ' q4 · device: wasm (CPU, 1 thread) · load ' + loadSecs + 's · draft ' + secs + 's · ' + draftText.length + ' chars · temp 0.2 · max_new_tokens 1500');
+    setProgress('Model: ' + REPO + ' ' + FILE + ' · llama.cpp CPU · load ' + loadSecs + 's · draft ' + secs + 's · ' + draftText.length + ' chars · temp 0.2 · max_tokens 1500');
     const blob = new Blob([draftText], { type: 'text/plain' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
